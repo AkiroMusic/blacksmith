@@ -54,7 +54,8 @@ fn rank(status: &Status) -> u8 {
         Status::Rosetta => 2,
         Status::Deprecated { .. } => 3,
         Status::Vst2 { .. } => 4,
-        Status::Installed => 5,
+        Status::Clap { .. } => 5,
+        Status::Installed => 6,
     }
 }
 
@@ -62,6 +63,7 @@ fn format_label(f: Format) -> &'static str {
     match f {
         Format::Vst2 => "VST2",
         Format::Vst3 => "VST3",
+        Format::Clap => "CLAP",
     }
 }
 
@@ -574,6 +576,7 @@ impl App {
         let what = match plugin.format {
             Format::Vst2 => "转换成你选的 VST3，存档按 VST3 规范带过去",
             Format::Vst3 => "改成你选的插件的 ID，存档原样带过去",
+            Format::Clap => "把 CLAP 的存档转成 VST3 带过去；换成别的插件会丢掉设置",
         };
         container(
             column![
@@ -714,13 +717,16 @@ impl App {
             column![].into()
         };
 
-        let legend: [(Status, &str); 8] = [
+        let legend: Vec<(Status, &str)> = vec![
             (Status::Installed, "FL 按格式和 ID 能在这台电脑上找到它"),
             (Status::Mismatch, "工程里存的 VST3 ID 这台电脑上没有，但装着同名同厂商的插件；可以改成它"),
             (Status::Missing, "ID 和名字都对不上，多半是没装；可以手动选一个已装的插件"),
             (Status::Vst2 { installed: Some(true) }, "VST2，这台电脑上装着；可以升级到 VST3"),
             (Status::Vst2 { installed: Some(false) }, "VST2，这台电脑上没装；装着 VST3 的话可以升级"),
             (Status::Vst2 { installed: None }, "VST2；没找到宿主的插件数据库，不知道装没装"),
+            (Status::Clap { installed: Some(true) }, "CLAP；装着同名同厂商的 VST3，可以把存档转成 VST3 带过去"),
+            (Status::Clap { installed: Some(false) }, "CLAP；这台电脑上没有对应的 VST3，没法转换"),
+            (Status::Clap { installed: None }, "CLAP；没找到宿主的插件数据库，不知道有没有对应的 VST3"),
             (Status::Deprecated { successor: "" }, "装着，但厂商已经停产，有接替它的新插件；新插件装着的话可以换过去"),
             (Status::Rosetta, "装着，但只有 Intel 版：Apple 芯片的 Mac 上要用 Rosetta 打开宿主才能加载；有原生的 VST3 的话可以升级过去"),
         ];

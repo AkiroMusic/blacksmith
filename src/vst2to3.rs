@@ -7,9 +7,10 @@
 //! SDK's hand-over, which only works if the plugin implements it. Plugins
 //! whose formats save different data (Spire, DUNE 3…) need more than one set.
 //!
-//! FL projects don't use this table yet: FL's generic path hands every chunk
-//! over in a `VstW` wrapper (`convert.rs`), and an FL rule also needs the
-//! VST3's FL template (`plugins.rs`).
+//! FL projects don't use this table: FL's VST2 path hands every chunk over in
+//! a `VstW` wrapper (`convert.rs`), and FL's CLAP → VST3 path reads the same
+//! FabFilter `FFBS` block but writes FL's own VST3 record layout
+//! (`convert::fabfilter_clap_state`).
 
 use std::sync::OnceLock;
 

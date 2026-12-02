@@ -16,13 +16,16 @@ use crate::convert::How;
 pub enum Format {
     Vst2,
     Vst3,
+    /// A CLAP plugin in an FL Studio project (Live doesn't load CLAP).
+    Clap,
 }
 
 /// A plugin as a project refers to it: what the host looks it up by, and its name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Plugin {
     pub format: Format,
-    /// VST2: the unique ID (4 bytes, big-endian); VST3: the class ID in FL's (COM) byte order.
+    /// VST2: the unique ID (4 bytes, big-endian); VST3: the class ID in FL's
+    /// (COM) byte order; CLAP: the plugin ID string (UTF-8).
     pub id: Vec<u8>,
     pub name: String,
     pub vendor: String,
@@ -39,6 +42,9 @@ pub enum Status {
     Missing,
     /// A VST2; whether it's installed here (`None`: unknown, no local database).
     Vst2 { installed: Option<bool> },
+    /// A CLAP; `installed` says whether a VST3 of the same plugin is installed
+    /// here, i.e. whether it can be moved to VST3 at all.
+    Clap { installed: Option<bool> },
     /// Installed, but its binary has no arm64: on Apple Silicon the host only
     /// loads it when opened with Rosetta (`arch.rs`).
     Rosetta,
@@ -49,7 +55,7 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fix {
-    /// VST2 → VST3. `target`: the VST3's name; `installed`: FL here has it.
+    /// VST2 or CLAP → VST3. `target`: the VST3's name; `installed`: FL here has it.
     Upgrade { how: How, target: String, installed: bool },
     /// An older VST3 build's ID → the current one, by an official rule.
     Relink { rule: &'static str },

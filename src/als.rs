@@ -128,6 +128,8 @@ pub fn saved(set: &Set) -> Vec<Saved> {
             let (state, controller) = match inst.plugin.format {
                 Format::Vst2 => (bytes("Buffer"), Vec::new()),
                 Format::Vst3 => (bytes("ProcessorState"), bytes("ControllerState")),
+                // Live doesn't load CLAP; `instances` never yields one.
+                Format::Clap => (Vec::new(), Vec::new()),
             };
             let kind = value_of(block, "Type")
                 .and_then(|(_, v)| v.parse::<i64>().ok())
@@ -166,6 +168,8 @@ fn instances(xml: &str) -> Vec<Instance> {
                     let name = value_of(&outside, "Name").map(|(_, v)| unescape(v)).unwrap_or_default();
                     Plugin { format, id: id.to_vec(), name, vendor: String::new() }
                 }
+                // Live doesn't load CLAP.
+                Format::Clap => continue,
             };
             let device = xml[..start].rfind("<PluginDevice ").and_then(|ds| {
                 let close = "</PluginDevice>";
@@ -220,6 +224,8 @@ fn found(lib: &Library, plugin: &Plugin) -> (Status, Option<Fix>) {
                 None => (status, fix),
             }
         }
+        // Live doesn't load CLAP; `instances` never yields one.
+        Format::Clap => (Status::Missing, None),
     }
 }
 

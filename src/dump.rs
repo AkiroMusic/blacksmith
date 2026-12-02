@@ -372,11 +372,12 @@ fn tail(a: &[u8], b: &[u8]) -> Option<String> {
 }
 
 fn line(i: usize, s: &Saved) -> String {
-    let id = match s.plugin.format {
-        Format::Vst2 => format!("{} {}", String::from_utf8_lossy(&s.plugin.id), s.kind),
-        Format::Vst3 => fuid(&s.plugin.id),
+    let (id, format) = match s.plugin.format {
+        Format::Vst2 => (format!("{} {}", String::from_utf8_lossy(&s.plugin.id), s.kind), "VST2"),
+        Format::Vst3 => (fuid(&s.plugin.id), "VST3"),
+        // Live doesn't load CLAP; `Saved` never holds one.
+        Format::Clap => (String::from_utf8_lossy(&s.plugin.id).into_owned(), "CLAP"),
     };
-    let format = if s.plugin.format == Format::Vst2 { "VST2" } else { "VST3" };
     let ctrl = if s.controller.is_empty() { String::new() } else { format!("  控制器 {} B", s.controller.len()) };
     format!("{i:3}  {format}  {:22} {:18} {id}  {}{ctrl}", s.plugin.name, s.track, describe(s))
 }

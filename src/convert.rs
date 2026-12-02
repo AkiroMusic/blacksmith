@@ -1,16 +1,17 @@
-//! VST2 → VST3 upgrades inside an FL Studio project.
+//! VST2 / CLAP → VST3 upgrades inside an FL Studio project.
 //!
-//! FL keeps each wrapped plugin in a `PLUGIN_DATA` event: a u32 kind (10 for
-//! VST) followed by records (see `flp::read_records`). The ones that differ:
+//! FL keeps each wrapped plugin in a `PLUGIN_DATA` event: a u32 kind (10 or 12
+//! for VST) followed by records (see `flp::read_records`). The ones that differ:
 //!
-//! | id | VST2                          | VST3                                          |
-//! |----|-------------------------------|-----------------------------------------------|
-//! | 50 | flags (0)                     | flags (8)                                     |
-//! | 51 | FourCC (unique ID, LE)        | —                                             |
-//! | 52 | —                             | class ID (16 bytes, COM byte order)           |
-//! | 55 | path to the .dll              | path to the binary inside the .vst3 bundle    |
-//! | 57 | 0x960 on every VST2 seen (meaning unknown) | —                                |
-//! | 53 | 21-byte header + plugin chunk | records: 1 header · 3 component state · 4 parameter ID table |
+//! | id | VST2                          | VST3                                          | CLAP                          |
+//! |----|-------------------------------|-----------------------------------------------|-------------------------------|
+//! | 50 | flags (0)                     | flags (8)                                     | flags (11)                    |
+//! | 51 | FourCC (unique ID, LE)        | —                                             | —                             |
+//! | 52 | —                             | class ID (16 bytes, COM byte order)           | —                             |
+//! | 58 | —                             | —                                             | plugin ID string              |
+//! | 55 | path to the .dll              | path to the binary inside the .vst3 bundle    | path to the .clap             |
+//! | 57 | 0x960 on every VST2 seen (meaning unknown) | —                                | —                             |
+//! | 53 | 21-byte header + plugin chunk | records: 1 header · 3 component · 2 controller · 4 parameter IDs | 4-byte version + FFBS + editor blocks |
 //!
 //! Each VST2 instance is matched in order against:
 //! 1. a **known plugin** (`plugins.rs`): exact class ID and a verified state
@@ -20,9 +21,15 @@
 //!    plugin library (`library.rs`), else FL's own class ID record on the
 //!    instance, else Steinberg's naming rule (`vst3.rs`) and hand it the VST2 state the way Steinberg's spec says
 //!    hosts must: as an FXB bank (`VST3::tryVst2StateLoad` in the VST3 SDK).
+//!
+//! A CLAP instance is moved to the installed VST3 of the same plugin. FabFilter
+//! writes the same `FFBS` parameter block in both formats, so its state is
+//! converted exactly (`fabfilter_clap_state`); other CLAP plugins' states have
+//! no common VST3 layout and are only re-identified with the state dropped.
 
+use crate::check::Plugin;
 use crate::flp::{Project, Records, read_records, write_records};
-use crate::library::{Entry, Library};
+use crate::library::{Entry, Library, plugin_key};
 use crate::{plugins, vst3};
 
 pub const PLUGIN_DATA: u8 = 213;
@@ -44,13 +51,23 @@ pub const PATH: u32 = 55;
 pub const VENDOR: u32 = 56;
 /// Not the parameter count (it is 0x960 on every VST2 seen); dropped on conversion.
 pub const VST2_57: u32 = 57;
+/// CLAP plugin ID (e.g. `com.FabFilter.Pro-Q.4`); CLAP instances carry one
+/// instead of a FourCC or VST3 class ID.
+pub const CLAP_ID: u32 = 58;
 
 const VST3_STATE_VERSION: u32 = 1;
 pub const VST3_HEADER: u32 = 1;
+pub const VST3_CONTROLLER: u32 = 2;
 pub const VST3_COMPONENT: u32 = 3;
 pub const VST3_PARAM_IDS: u32 = 4;
 const VST2_HEADER: usize = 21;
-const VST3_FLAG: u32 = 8;
+
+/// FL's plugin class (record 50): VST2 effect 0 / instrument 4, VST3 effect 7
+/// / instrument 8, CLAP effect 11 / instrument 12, as `ps_file_plugclass` in
+/// FL's own plugin database.
+fn vst3_plugin_class(class: u32) -> u32 {
+    if matches!(class, 4 | 8 | 12) { 8 } else { 7 }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum How {
@@ -192,7 +209,8 @@ fn vst3_records(old: &[(u32, Vec<u8>)], target: &Target, component_state: Vec<u8
             FLAGS => {
                 let mut f = data.clone();
                 if f.len() >= 4 {
-                    f[..4].copy_from_slice(&VST3_FLAG.to_le_bytes());
+                    let class = u32::from_le_bytes(f[..4].try_into().unwrap());
+                    f[..4].copy_from_slice(&vst3_plugin_class(class).to_le_bytes());
                 }
                 out.push((FLAGS, f));
                 out.push((CLASS_ID, target.class_id.clone()));
@@ -220,6 +238,189 @@ pub fn vst2_to_product(old: &[(u32, Vec<u8>)], target: &Target, state: fn(&[u8])
         }
     }
     Some(records)
+}
+
+/// The four records of an FL VST3 state, converted from FabFilter's CLAP state.
+pub struct FabFilterState {
+    pub header: Vec<u8>,
+    pub component: Vec<u8>,
+    pub controller: Vec<u8>,
+    pub params: Vec<u8>,
+}
+
+/// FL's VST3 state for a FabFilter plugin, from the state a CLAP instance saved.
+///
+/// FabFilter writes the same `FFBS` parameter block (`FFBS`, u32 version,
+/// u32 count, count × f32) in every format. A CLAP state is a 4-byte version,
+/// that block, then the editor blocks (`FQ4p`/`FL2p`/… + `CuSV`). FL's VST3
+/// state is a record list: 1 header · 3 component state (`FFBS` + `FFpr`) ·
+/// 2 controller state (editor blocks + the start of `FFed`) · 4 parameter IDs.
+///
+/// `template` is a VST3 instance of the same plugin in the project. Its record
+/// 1 (header) and record 4 (parameter IDs) are version-specific and copied;
+/// the parameter count also has to match the CLAP state's, or the two builds
+/// save different layouts and the state isn't handed over.
+pub fn fabfilter_clap_state(clap_state: &[u8], template: Option<&Target>) -> Option<FabFilterState> {
+    if clap_state.get(..4)? != b"\0\0\0\0" || clap_state.get(4..8)? != b"FFBS" {
+        return None;
+    }
+    let version = u32::from_le_bytes(clap_state.get(8..12)?.try_into().ok()?);
+    if version != 1 {
+        return None;
+    }
+    let n = u32::from_le_bytes(clap_state.get(12..16)?.try_into().ok()?) as usize;
+    let ffbs_end = 4usize.checked_add(12)?.checked_add(4usize.checked_mul(n)?)?;
+    let ffbs = clap_state.get(4..ffbs_end)?;
+    let tail = clap_state.get(ffbs_end..)?;
+
+    // FL's component state: FabFilter's parameter block, then the empty `FFpr`
+    // trailer its VST3 writes after it.
+    let mut component = ffbs.to_vec();
+    component.extend(b"FFpr");
+    component.extend(1u32.to_le_bytes());
+    component.extend(0u32.to_le_bytes());
+
+    // The controller record: the editor blocks followed by the first 12 bytes
+    // of FabFilter's `FFed` trailer (`FFed`, u32 0, f32 1.0).
+    let mut controller = tail.to_vec();
+    controller.extend(b"FFed");
+    controller.extend(0u32.to_le_bytes());
+    controller.extend(1.0f32.to_le_bytes());
+
+    let template = template.and_then(|t| t.state.as_ref());
+    let params = match template.and_then(|s| get(s, VST3_PARAM_IDS)) {
+        Some(table) => {
+            let count = u32::from_le_bytes(table.get(..4)?.try_into().ok()?) as usize;
+            if count != n.checked_add(137)? {
+                return None;
+            }
+            table.to_vec()
+        }
+        None => {
+            // FabFilter's VST3 state adds 137 parameter IDs after the plugin's
+            // own parameters (the same count on every plugin seen).
+            let count = n.checked_add(137)?;
+            let mut table = u32::try_from(count).ok()?.to_le_bytes().to_vec();
+            for i in 0..n {
+                table.extend(u32::try_from(i).ok()?.to_le_bytes());
+            }
+            for i in 0..137u32 {
+                table.extend((0x4000_0000 + i).to_le_bytes());
+            }
+            table
+        }
+    };
+    let header = template.and_then(|s| get(s, VST3_HEADER)).map(<[u8]>::to_vec).unwrap_or_else(|| {
+        let mut h = vec![0; 64];
+        h[0] = 1;
+        h
+    });
+    Some(FabFilterState { header, component, controller, params })
+}
+
+/// Where a CLAP instance should go: a VST3 instance of the same plugin already
+/// in the project (its records are the state template for the installed
+/// build), else the installed VST3 the library matches by name and vendor. The
+/// path comes from this computer's library when known. `None`: no VST3 of this
+/// plugin on this computer.
+pub fn clap_target(lib: &Library, plugin: &Plugin, in_project: &[Records], old: &[(u32, Vec<u8>)]) -> Option<Target> {
+    let key = plugin_key(&plugin.name, &plugin.vendor);
+    if !key.is_empty() {
+        let template = in_project.iter().find(|r| {
+            get(r, CLASS_ID).is_some()
+                && get(r, FOURCC).is_none()
+                && get(r, CLAP_ID).is_none()
+                && plugin_key(&text(r, NAME), &text(r, VENDOR)) == key
+        });
+        if let Some(mut target) = template.and_then(|r| Target::from_instance(r)) {
+            // Prefer this computer's installed path: the template can come
+            // from another machine (a Windows project), and its path is stale.
+            if let Some(entry) = lib.by_class_id(&target.class_id) {
+                target.path = installed_path(entry, old);
+            }
+            return Some(target);
+        }
+    }
+    let entry = lib.matching(&plugin.name, &plugin.vendor).into_iter().next()?;
+    Some(Target { class_id: entry.class_id.to_vec(), path: installed_path(entry, old), state: None })
+}
+
+/// The installed VST3's path, or the standard location for a VST3 the library
+/// knows without a path (the built-in table).
+fn installed_path(entry: &Entry, old: &[(u32, Vec<u8>)]) -> String {
+    entry.path.map(str::to_string).unwrap_or_else(|| {
+        let bundle = entry.vst3_file.trim_end_matches(".vst3");
+        vst3::default_path(bundle, &text(old, PATH))
+    })
+}
+
+/// Converts one FL CLAP instance to `target`'s VST3, keeping FabFilter's
+/// parameters. `name`: the VST3's display name when the project has a VST3
+/// instance of it (`FabFilter Pro-Q 4` rather than the library's `Pro-Q 4`).
+/// `None`: the state isn't a FabFilter `FFBS` one.
+pub fn clap_to_vst3(old: &[(u32, Vec<u8>)], target: &Target, name: Option<&str>) -> Option<Records> {
+    let fabfilter = fabfilter_clap_state(get(old, STATE)?, Some(target))?;
+    let mut out = Records::new();
+    for (id, data) in old {
+        match *id {
+            CLAP_ID | VST2_57 | CLASS_ID => {}
+            FLAGS => {
+                let mut f = data.clone();
+                if f.len() >= 4 {
+                    let class = u32::from_le_bytes(f[..4].try_into().unwrap());
+                    f[..4].copy_from_slice(&vst3_plugin_class(class).to_le_bytes());
+                }
+                out.push((FLAGS, f));
+                out.push((CLASS_ID, target.class_id.clone()));
+            }
+            PATH => out.push((PATH, target.path.as_bytes().to_vec())),
+            NAME => out.push((NAME, name.map_or_else(|| data.clone(), |n| n.as_bytes().to_vec()))),
+            STATE => {} // written last, like FL does
+            _ => out.push((*id, data.clone())),
+        }
+    }
+    if get(&out, CLASS_ID).is_none() {
+        out.push((CLASS_ID, target.class_id.clone()));
+    }
+    let state = write_records(
+        VST3_STATE_VERSION,
+        &[
+            (VST3_HEADER, fabfilter.header),
+            (VST3_COMPONENT, fabfilter.component),
+            (VST3_CONTROLLER, fabfilter.controller),
+            (VST3_PARAM_IDS, fabfilter.params),
+        ],
+    );
+    out.push((STATE, state));
+    Some(out)
+}
+
+/// A CLAP instance pointed at another installed VST3, its state dropped, its
+/// name replaced by `name`, and its plugin class by the target's kind (only for
+/// a plugin whose CLAP state Blacksmith can't convert).
+pub fn clap_retarget(old: &[(u32, Vec<u8>)], target: &Target, name: Option<&str>, instrument: bool) -> Records {
+    let mut out = Records::new();
+    for (id, data) in old {
+        match *id {
+            CLAP_ID | VST2_57 | CLASS_ID | STATE => {}
+            FLAGS => {
+                let mut f = data.clone();
+                if f.len() >= 4 {
+                    let class = if instrument { 8u32 } else { 7u32 };
+                    f[..4].copy_from_slice(&class.to_le_bytes());
+                }
+                out.push((FLAGS, f));
+                out.push((CLASS_ID, target.class_id.clone()));
+            }
+            PATH => out.push((PATH, target.path.as_bytes().to_vec())),
+            NAME => out.push((NAME, name.map_or_else(|| data.clone(), |n| n.as_bytes().to_vec()))),
+            _ => out.push((*id, data.clone())),
+        }
+    }
+    if get(&out, CLASS_ID).is_none() {
+        out.push((CLASS_ID, target.class_id.clone()));
+    }
+    out
 }
 
 /// Wraps a VST2 chunk the way Cubase hands VST2 state to a VST3 plugin and
@@ -592,5 +793,113 @@ pub(crate) mod tests {
         assert_eq!(i32::from_be_bytes(b[20..24].try_into().unwrap()) as usize, b.len() - 24);
         assert_eq!(&b[32..36], b"XfsX");
         assert_eq!(u32::from_be_bytes(b[172..176].try_into().unwrap()), 5);
+    }
+
+    fn clap_state(n: u32) -> Vec<u8> {
+        let mut s = vec![0, 0, 0, 0];
+        s.extend(b"FFBS");
+        s.extend(1u32.to_le_bytes());
+        s.extend(n.to_le_bytes());
+        for i in 0..n {
+            s.extend((i as f32 / 10.0).to_le_bytes());
+        }
+        s.extend(b"FQ4p\x03\0\0\0Default Setting\0CuSV\x01\0\0\0");
+        s
+    }
+
+    fn clap_instance(state: &[u8]) -> Vec<u8> {
+        write_records(
+            12,
+            &[
+                (FLAGS, 11u32.to_le_bytes().to_vec()),
+                (CLAP_ID, b"com.FabFilter.Pro-Q.4".to_vec()),
+                (NAME, b"Pro-Q 4".to_vec()),
+                (PATH, b"C:\\Program Files\\Common Files\\CLAP\\FabFilter\\FabFilter Pro-Q 4.clap".to_vec()),
+                (VENDOR, b"FabFilter".to_vec()),
+                (STATE, state.to_vec()),
+            ],
+        )
+    }
+
+    #[test]
+    fn fabfilter_clap_state_builds_fls_vst3_records() {
+        let f = fabfilter_clap_state(&clap_state(2), None).unwrap();
+        assert_eq!(f.header.len(), 64);
+        assert_eq!(f.header[0], 1);
+        assert_eq!(&f.component[..4], b"FFBS");
+        assert!(f.component.ends_with(b"FFpr\x01\0\0\0\0\0\0\0"));
+        assert!(f.controller.ends_with(b"FFed\0\0\0\0\0\0\x80\x3f"));
+        assert_eq!(f.params.len(), 4 + 4 * (2 + 137));
+        assert_eq!(u32::from_le_bytes(f.params[..4].try_into().unwrap()), 139);
+        assert_eq!(&f.params[8..12], &1u32.to_le_bytes());
+        assert_eq!(&f.params[f.params.len() - 4..], &(0x4000_0000u32 + 136).to_le_bytes());
+        // Not a FabFilter FFBS state: don't guess.
+        assert!(fabfilter_clap_state(b"\0\0\0\0VC2!", None).is_none());
+    }
+
+    #[test]
+    fn fabfilter_clap_state_takes_the_vst3_template_and_checks_the_count() {
+        let state = clap_state(2);
+        let mut params = 139u32.to_le_bytes().to_vec();
+        params.extend([0u8; 4 * 139]);
+        let template = Target {
+            class_id: vec![1; 16],
+            path: String::new(),
+            state: Some(vec![(VST3_HEADER, vec![9; 64]), (VST3_PARAM_IDS, params)]),
+        };
+        let f = fabfilter_clap_state(&state, Some(&template)).unwrap();
+        assert_eq!(f.header, vec![9; 64]);
+        assert_eq!(u32::from_le_bytes(f.params[..4].try_into().unwrap()), 139);
+
+        let mut wrong = 138u32.to_le_bytes().to_vec();
+        wrong.extend([0u8; 4 * 138]);
+        let template = Target {
+            class_id: vec![1; 16],
+            path: String::new(),
+            state: Some(vec![(VST3_PARAM_IDS, wrong)]),
+        };
+        assert!(fabfilter_clap_state(&state, Some(&template)).is_none());
+    }
+
+    #[test]
+    fn clap_to_vst3_keeps_fabfilter_parameters() {
+        let old = read_records(&clap_instance(&clap_state(2))[4..]).unwrap();
+        let target = Target {
+            class_id: b"0123456789abcdef".to_vec(),
+            path: "/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 4.vst3".into(),
+            state: None,
+        };
+        let out = clap_to_vst3(&old, &target, Some("FabFilter Pro-Q 4")).unwrap();
+        assert_eq!(get(&out, CLAP_ID), None);
+        assert_eq!(get(&out, CLASS_ID), Some(&b"0123456789abcdef"[..]));
+        assert_eq!(get(&out, NAME), Some(&b"FabFilter Pro-Q 4"[..]));
+        assert_eq!(get(&out, PATH), Some(&b"/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 4.vst3"[..]));
+        // A CLAP effect becomes a VST3 effect (7), not FL's instrument class (8).
+        assert_eq!(u32::from_le_bytes(get(&out, FLAGS).unwrap()[..4].try_into().unwrap()), 7);
+
+        let state = read_records(&get(&out, STATE).unwrap()[4..]).unwrap();
+        assert_eq!(state.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 3, 2, 4]);
+        assert!(get(&state, VST3_COMPONENT).unwrap().starts_with(b"FFBS"));
+        assert!(get(&state, VST3_CONTROLLER).unwrap().ends_with(b"FFed\0\0\0\0\0\0\x80\x3f"));
+        assert_eq!(u32::from_le_bytes(get(&state, VST3_PARAM_IDS).unwrap()[..4].try_into().unwrap()), 139);
+    }
+
+    #[test]
+    fn clap_retarget_drops_the_state() {
+        let old = read_records(&clap_instance(&clap_state(2))[4..]).unwrap();
+        let target = Target { class_id: vec![5; 16], path: "/x.vst3".into(), state: None };
+        let out = clap_retarget(&old, &target, Some("Other"), false);
+        assert_eq!(get(&out, STATE), None);
+        assert_eq!(get(&out, CLAP_ID), None);
+        assert_eq!(get(&out, CLASS_ID), Some(&[5u8; 16][..]));
+        assert_eq!(get(&out, NAME), Some(&b"Other"[..]));
+    }
+
+    #[test]
+    fn plugin_class_maps_between_formats() {
+        assert_eq!(vst3_plugin_class(0), 7); // VST2 effect
+        assert_eq!(vst3_plugin_class(4), 8); // VST2 instrument
+        assert_eq!(vst3_plugin_class(11), 7); // CLAP effect
+        assert_eq!(vst3_plugin_class(12), 8); // CLAP instrument
     }
 }
