@@ -10,6 +10,7 @@ Rules are kept in three places:
 - `src/plugins.rs`: 官方支持 for FL.
 - `src/upgrades.rs`: 升级插件 and 停产插件, moving to a newer product (`deprecated`: the old one is
   discontinued and shows as 已停产).
+- `src/convert.rs`: CLAP → VST3 for FL (FabFilter's shared `FFBS` state).
 - `assets/vst2to3.tsv`: VST2 → VST3 of the same plugin in Live sets, one row per plugin (the
   state conversions it names are in `src/vst2to3.rs`).
 
@@ -27,6 +28,28 @@ Rules are kept in three places:
 | OTT | VST2 → VST3 (`plugins.rs`) | the owner's FL project with OTT VST2 + VST3 | 19 f32 → 20 f32 (+1 new, 0), param table 0..=19 + `prog` | verified: FL re-save, `--dump` shows all 19 parameters equal |
 | OTT (older VST3, `XESV…` ID) | relink alias (`plugins.rs`) | a project from the web (Ariiol, Windows, FL wrapper v11) | 19 → 20 f32 | verified: the repaired project opens |
 | Kontakt (6) VST3 → Kontakt 8 | 升级插件 (`upgrades.rs`) | `test-projects/kontakt vs kontakt 8/kontakt vs kontakt 8.flp` | `hsin` state as is, Kontakt 8's FL template | verified, FL Studio 2025 |
+
+### CLAP → VST3
+
+| Plugin | Rule | Project | State conversion | Status |
+|---|---|---|---|---|
+| FabFilter Pro-Q 4, Pro-C 3, Pro-L 2, Pro-R 2 | CLAP → VST3 (`convert.rs`) | `Coliguidity-id1.flp` (66 CLAP instances) | CLAP `u32 0 · FFBS · editor blocks` → FL VST3 records `1 header · 3 component · 2 controller · 4 parameter IDs` | verified, FL 26.1.6 (macOS) |
+
+FL's VST3 state for a FabFilter plugin is a record list. The CLAP state is a 4-byte version,
+the same `FFBS` parameter block the VST3 uses, then the editor/preset blocks (`FQ4p`/`FL2p`/… +
+`CuSV`). `convert::fabfilter_clap_state` moves the block into record 3, the editor blocks into
+record 2, and takes the version-specific header (record 1) and parameter IDs (record 4) from a
+VST3 instance of the same plugin in the project (or generates them; the parameter count is
+checked against the CLAP state).
+
+After converting, FL re-saved the project: Pro-Q 4, Pro-C 3 and Pro-R 2 kept their FFBS floats
+byte-identical; Pro-L 2 rewrote them to its VST3-native `FabF` state with all 32 values equal.
+The converted instances also match, byte for byte, a separately converted copy that FL had
+opened.
+
+Record 50's plugin class follows FL's `ps_file_plugclass`: VST2 effect 0 / instrument 4, VST3
+effect 7 / instrument 8, CLAP effect 11 / instrument 12. The conversion maps it instead of
+writing VST3's instrument class for every plugin.
 
 ## Ableton Live (`.als`)
 

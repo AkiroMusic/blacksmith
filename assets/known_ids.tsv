@@ -86,6 +86,7 @@ fourcc	class_id	kind	vst3_file	vendor	name
 464d6963	34fc1a754315bc4caa73672a109be0ff	effect	FabFilter Micro.vst3	FabFilter	FabFilter Micro
 46463031	40fc4092cd10a045b7dacecaddc2e97a	instrument	FabFilter One.vst3	FabFilter	FabFilter One
 46433270	e315f479e7c80748ad5da3cf7024f618	effect	FabFilter Pro-C 2.vst3	FabFilter	FabFilter Pro-C 2
+-	d665a7b0fe4efa428c7efa87bf5da0a9	effect	FabFilter Pro-C 3.vst3	FabFilter	FabFilter Pro-C 3
 46505372	d024e359e88ee111b8578101bbe59b18	effect	FabFilter Pro-DS.vst3	FabFilter	FabFilter Pro-DS
 46504772	f7cc1d9d8a916f43a3cdd7115d8b193b	effect	FabFilter Pro-G.vst3	FabFilter	FabFilter Pro-G
 46504c72	3a70f25a5fe6de11b8047c9c56d89593	effect	FabFilter Pro-L.vst3	FabFilter	FabFilter Pro-L

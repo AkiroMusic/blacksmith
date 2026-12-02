@@ -9,6 +9,8 @@ here and why — then saves a repaired copy:
 - **Plugins with the wrong ID** (an older build, another vendor build) are pointed at the plugin you
   actually have installed, or at one you pick.
 - **VST2 plugins** are upgraded to their VST3 with the same sound and settings.
+- **CLAP plugins** in FL Studio projects are moved to the installed VST3 of the same plugin with
+  their settings (FabFilter, verified on FL 26.1.6).
 - **Old products** are moved to their newer version (升级插件: Kontakt → Kontakt 8, …).
 
 It reads FL Studio `.flp` projects and Ableton Live `.als` sets, checks them against the plugins
@@ -21,9 +23,9 @@ One table, one row per plugin in the project:
 
 | Column | |
 |---|---|
-| 状态 | ✓ 已安装 (FL finds it here, by format and ID) · ⚠ ID 对不上 (that VST3 ID isn't installed, but a plugin of the same name and vendor is) · ✕ 未安装 · VST2 (installed or not) |
+| 状态 | ✓ 已安装 (FL finds it here, by format and ID) · ⚠ ID 对不上 (that VST3 ID isn't installed, but a plugin of the same name and vendor is) · ✕ 未安装 · VST2 (installed or not) · CLAP (installed as a VST3 or not) |
 | 可以做什么 | 升级到 VST3 · 改成已装的插件 · 选择已装的插件… (pick any installed plugin yourself) |
-| 官方支持 / 未验证 | Official rules (`src/plugins.rs`, currently Serum and OTT) are checked in FL: the plugin loads with its settings. Everything else is marked 未验证: FL finds the plugin, but whether it reads the state hasn't been tried. |
+| 官方支持 / 未验证 | Official rules (`src/plugins.rs` for VST2, `convert.rs` for FabFilter CLAP) are checked in FL: the plugin loads with its settings. Everything else is marked 未验证: FL finds the plugin, but whether it reads the state hasn't been tried. |
 
 Tick or untick each row; fixes that would leave a plugin FL can't find (an upgrade to a VST3 that
 isn't installed) start unticked.
@@ -67,6 +69,10 @@ binary path, and saved state. FL finds a plugin by format and ID, never by name.
   the project, the plugin library, FL's own record, or Steinberg's naming rule, in that order.
 - **Changing an ID** points a VST3 instance at the installed plugin's class ID and keeps its
   state; official rules also convert the state of older builds (OTT).
+- **Moving a CLAP** swaps the CLAP ID and format code for the VST3 class ID and rebuilds FL's VST3
+  state records (1 header · 3 component · 2 controller · 4 parameter IDs). FabFilter writes the
+  same `FFBS` parameter block in CLAP and VST3, so its parameters carry over exactly; a CLAP
+  plugin with any other state layout is only re-identified with its state dropped.
 
 ## Build
 

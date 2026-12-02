@@ -272,6 +272,9 @@ fn status_label(status: &Status) -> (String, Tone) {
         Status::Vst2 { installed: Some(true) } => ("VST2 · 已安装".into(), Tone::Green),
         Status::Vst2 { installed: Some(false) } => ("VST2 · 未安装".into(), Tone::Red),
         Status::Vst2 { installed: None } => ("VST2".into(), Tone::Amber),
+        Status::Clap { installed: Some(true) } => ("CLAP · 可转 VST3".into(), Tone::Green),
+        Status::Clap { installed: Some(false) } => ("CLAP · 无 VST3".into(), Tone::Red),
+        Status::Clap { installed: None } => ("CLAP".into(), Tone::Amber),
         Status::Rosetta => ("仅 Intel · 需 Rosetta".into(), Tone::Amber),
         Status::Deprecated { .. } => ("已停产".into(), Tone::Amber),
     }

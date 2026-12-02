@@ -1,19 +1,23 @@
 //! FL Studio projects (`.flp`) for 检查工程: every plugin instance's status
 //! against FL's plugin library, the suggested fix, and applying the choices.
-//! Instances are converted by `convert.rs` (VST2 → VST3) and `repair.rs`
-//! (VST3 IDs).
+//! Instances are converted by `convert.rs` (VST2 / CLAP → VST3) and
+//! `repair.rs` (VST3 IDs).
 
 use crate::check::{self, Choice, Choices, Finding, Fix, Format, Plugin, Status};
-use crate::convert::{self, CLASS_ID, How, NAME, PATH, PLUGIN_DATA, STATE, VENDOR, get, plugin_records, text, wrapper_version};
+use crate::convert::{self, CLASS_ID, CLAP_ID, How, NAME, PATH, PLUGIN_DATA, STATE, VENDOR, get, plugin_records, text, wrapper_version};
 use crate::flp::{Project, Records, write_records};
 use crate::library::{Entry, Library};
-use crate::{plugins, repair, upgrades};
+use crate::{plugins, repair, upgrades, vst3};
 
 /// The plugin an instance names.
 fn plugin_of(records: &[(u32, Vec<u8>)]) -> Option<Plugin> {
     let (format, id) = match convert::fourcc(records) {
         Some(f) => (Format::Vst2, f.to_be_bytes().to_vec()),
-        None => (Format::Vst3, get(records, CLASS_ID)?.to_vec()),
+        None => match (get(records, CLASS_ID), get(records, CLAP_ID)) {
+            (Some(id), _) => (Format::Vst3, id.to_vec()),
+            (None, Some(id)) => (Format::Clap, id.to_vec()),
+            (None, None) => return None,
+        },
     };
     Some(Plugin { format, id, name: text(records, NAME), vendor: text(records, VENDOR) })
 }
@@ -70,6 +74,21 @@ fn found(lib: &Library, old: &[(u32, Vec<u8>)], plugin: &Plugin, in_project: &[R
                 None => (status, fix),
             }
         }
+        Format::Clap => {
+            let target = convert::clap_target(lib, plugin, in_project, old);
+            let installed = target.as_ref().is_some_and(|t| lib.is_installed(&t.class_id));
+            // Only hand the state over when both sides are FabFilter's FFBS
+            // layout; another CLAP plugin would open with the wrong settings.
+            let convertible = target
+                .as_ref()
+                .is_some_and(|t| get(old, STATE).and_then(|s| convert::fabfilter_clap_state(s, Some(t))).is_some());
+            let fix = target.as_ref().filter(|_| convertible).map(|t| Fix::Upgrade {
+                how: How::Known("FabFilter CLAP"),
+                target: name_of(lib, &t.class_id).unwrap_or_else(|| plugin.name.clone()),
+                installed,
+            });
+            (Status::Clap { installed: Some(installed) }, fix)
+        }
     }
 }
 
@@ -110,12 +129,52 @@ fn change(lib: &Library, old: &[(u32, Vec<u8>)], plugin: &Plugin, choice: Option
             convert::upgrade_instance(lib, old, in_project, Some(target)).ok()?.records
         }
         (Some(class_id), Format::Vst3) => repair::retarget(old, &class_id),
+        (Some(class_id), Format::Clap) => {
+            // Picking the same plugin keeps FabFilter's settings; picking any
+            // other plugin re-identifies the instance and drops its state.
+            let same = convert::clap_target(lib, plugin, in_project, old).filter(|t| t.class_id == class_id);
+            match same {
+                Some(target) => {
+                    let name = vst3_template_name(in_project, &target.class_id);
+                    convert::clap_to_vst3(old, &target, name.as_deref())?
+                }
+                None => {
+                    let entry: &Entry = lib.by_class_id(&class_id)?;
+                    convert::clap_retarget(old, &picked_target(entry, old), Some(entry.name), entry.instrument)
+                }
+            }
+        }
         (None, Format::Vst2) => convert::upgrade_instance(lib, old, in_project, None).ok()?.records,
         (None, Format::Vst3) => repair::repair_instance(lib, old, in_project).0?,
+        (None, Format::Clap) => {
+            let target = convert::clap_target(lib, plugin, in_project, old)?;
+            let name = vst3_template_name(in_project, &target.class_id);
+            convert::clap_to_vst3(old, &target, name.as_deref())?
+        }
     };
     // Without its state record FL loads the plugin with its defaults (FL's own
     // plugin presets, `.fst`, carry none either).
     Some(if decision.reset { records.into_iter().filter(|(id, _)| *id != STATE).collect() } else { records })
+}
+
+/// FL's own VST3 instance of this class ID names the plugin the way FL shows
+/// it (`FabFilter Pro-Q 4` rather than the library's `Pro-Q 4`).
+fn vst3_template_name(in_project: &[Records], class_id: &[u8]) -> Option<String> {
+    in_project
+        .iter()
+        .find(|r| get(r, CLASS_ID) == Some(class_id))
+        .map(|r| text(r, NAME))
+        .filter(|n| !n.is_empty())
+}
+
+/// An installed VST3 from the library, as a target for a CLAP instance that
+/// has to lose its state.
+fn picked_target(entry: &Entry, old: &[(u32, Vec<u8>)]) -> convert::Target {
+    let path = entry.path.map(str::to_string).unwrap_or_else(|| {
+        let bundle = entry.vst3_file.trim_end_matches(".vst3");
+        vst3::default_path(bundle, &text(old, PATH))
+    });
+    convert::Target { class_id: entry.class_id.to_vec(), path, state: None }
 }
 
 /// Applies the choices (and the default fixes); returns how many instances changed.
@@ -139,8 +198,12 @@ mod tests {
     use super::*;
     use crate::check::pending;
     use crate::convert::tests::project;
+    use crate::flp::read_records;
     use crate::library::{Host, get as library};
-    use crate::convert::{FLAGS, FOURCC, STATE, VST3_COMPONENT};
+    use crate::convert::{CLAP_ID, FLAGS, FOURCC, STATE, VST3_COMPONENT, VST3_HEADER, VST3_PARAM_IDS};
+
+    const PROQ4_ID: [u8; 16] =
+        [0x72, 0xbd, 0x57, 0xed, 0x60, 0x5c, 0x7e, 0x46, 0xa6, 0x4d, 0xd2, 0xf4, 0x00, 0x75, 0x8b, 0x6f];
 
     fn vst3(class_id: &[u8], name: &str, vendor: &str) -> Vec<u8> {
         let state = write_records(1, &[(VST3_COMPONENT, b"keep".to_vec())]);
@@ -215,5 +278,99 @@ mod tests {
         assert!(get(&plugin_records(&p.events[0].data).unwrap(), STATE).is_some());
         let after = analyse(library(Host::Fl), &p);
         assert!(after.iter().all(|f| f.plugin.format == Format::Vst3));
+    }
+
+    fn clap_proq4() -> Vec<u8> {
+        let mut state = vec![0, 0, 0, 0];
+        state.extend(b"FFBS");
+        state.extend(1u32.to_le_bytes());
+        state.extend(2u32.to_le_bytes());
+        state.extend(1.0f32.to_le_bytes());
+        state.extend(0.5f32.to_le_bytes());
+        state.extend(b"FQ4p\x03\0\0\0");
+        write_records(
+            12,
+            &[
+                (FLAGS, 11u32.to_le_bytes().to_vec()),
+                (CLAP_ID, b"com.FabFilter.Pro-Q.4".to_vec()),
+                (NAME, b"Pro-Q 4".to_vec()),
+                (PATH, b"C:\\CLAP\\FabFilter Pro-Q 4.clap".to_vec()),
+                (VENDOR, b"FabFilter".to_vec()),
+                (STATE, state),
+            ],
+        )
+    }
+
+    fn proq4_vst3_template() -> Vec<u8> {
+        let mut params = 139u32.to_le_bytes().to_vec();
+        for i in 0..139u32 {
+            params.extend(i.to_le_bytes());
+        }
+        let state = write_records(
+            1,
+            &[
+                (VST3_HEADER, vec![1; 64]),
+                (VST3_COMPONENT, b"old".to_vec()),
+                (VST3_PARAM_IDS, params),
+            ],
+        );
+        write_records(
+            12,
+            &[
+                (FLAGS, 7u32.to_le_bytes().to_vec()),
+                (CLASS_ID, PROQ4_ID.to_vec()),
+                (NAME, b"FabFilter Pro-Q 4".to_vec()),
+                (PATH, b"/Library/Audio/Plug-Ins/VST3/FabFilter Pro-Q 4.vst3".to_vec()),
+                (VENDOR, b"FabFilter".to_vec()),
+                (STATE, state),
+            ],
+        )
+    }
+
+    #[test]
+    fn clap_fabfilter_moves_to_vst3_and_keeps_its_state() {
+        let bytes = project(vec![
+            (PLUGIN_DATA, clap_proq4()),
+            (PLUGIN_DATA, proq4_vst3_template()),
+        ]);
+        let mut p = Project::parse(&bytes).unwrap();
+        let findings = analyse(library(Host::Fl), &p);
+        let clap = findings.iter().find(|f| f.plugin.format == Format::Clap).unwrap();
+        assert_eq!(clap.instances, 1);
+        assert_eq!(clap.plugin.id, b"com.FabFilter.Pro-Q.4");
+        assert_eq!(clap.status, Status::Clap { installed: Some(true) });
+        assert!(matches!(clap.fix, Some(Fix::Upgrade { how: How::Known("FabFilter CLAP"), installed: true, .. })));
+        // Verified on FL 26.1.6: on by default when the VST3 is installed.
+        assert_eq!(pending(&findings, &Choices::new()), 1);
+
+        assert_eq!(apply(library(Host::Fl), &mut p, &Choices::new()), 1);
+        let r = plugin_records(&p.events[0].data).unwrap();
+        assert_eq!(get(&r, CLAP_ID), None);
+        assert_eq!(get(&r, CLASS_ID), Some(&PROQ4_ID[..]));
+        assert_eq!(get(&r, NAME), Some(&b"FabFilter Pro-Q 4"[..]));
+        assert_eq!(u32::from_le_bytes(get(&r, FLAGS).unwrap()[..4].try_into().unwrap()), 7);
+        let st = read_records(&get(&r, STATE).unwrap()[4..]).unwrap();
+        assert_eq!(st.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 3, 2, 4]);
+        assert!(get(&st, VST3_COMPONENT).unwrap().starts_with(b"FFBS"));
+        assert_eq!(u32::from_le_bytes(get(&st, VST3_PARAM_IDS).unwrap()[..4].try_into().unwrap()), 139);
+    }
+
+    #[test]
+    fn clap_without_a_fabfilter_state_gets_no_fix() {
+        let mut clap = clap_proq4();
+        // Replace the state with a non-FFBS blob.
+        let mut records = read_records(&clap[4..]).unwrap();
+        for (id, d) in &mut records {
+            if *id == STATE {
+                *d = b"not a fabfilter state".to_vec();
+            }
+        }
+        clap = write_records(12, &records);
+        let p = Project::parse(&project(vec![(PLUGIN_DATA, clap)])).unwrap();
+        let f = analyse(library(Host::Fl), &p);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].status, Status::Clap { installed: Some(true) });
+        assert_eq!(f[0].fix, None);
+        assert_eq!(pending(&f, &Choices::new()), 0);
     }
 }

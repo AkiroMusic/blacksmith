@@ -136,6 +136,8 @@ pub fn of(plugin: &Plugin) -> Option<&'static Upgrade> {
     match plugin.format {
         Format::Vst3 => from_vst3(&plugin.id),
         Format::Vst2 => from_vst2(u32::from_be_bytes(plugin.id[..].try_into().ok()?)),
+        // No upgrade rules for CLAP; CLAP → VST3 lives in `convert.rs`.
+        Format::Clap => None,
     }
 }
 
